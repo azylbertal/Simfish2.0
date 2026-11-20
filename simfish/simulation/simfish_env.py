@@ -1027,7 +1027,7 @@ class BaseEnvironment(dm_env.Environment):
         else:
             if self.predator_location is None and self.rng.random() < self.predator_prob[self.num_steps]:
                 buffer_region = self.env_variables["predator_radius"] * 1.5
-                left_dist, bottom_dist, right_dist, top_dist = self.get_fish_proximity_to_walls()
+                left_dist, bottom_dist, right_dist, top_dist = self._get_fish_proximity_to_walls()
                 near_wall = left_dist < buffer_region or right_dist < buffer_region or top_dist < buffer_region or bottom_dist < buffer_region
                 if not near_wall:
                     return True
