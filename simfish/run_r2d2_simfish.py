@@ -21,7 +21,7 @@ from acme.jax import experiments
 from acme.utils import lp_utils
 import dm_env
 import launchpad as lp
-import json
+from utils import read_config_file
 from simulation import BaseEnvironment, Actions
 from simfish_rl import make_r2d2_networks
 from acme.utils import loggers
@@ -125,7 +125,7 @@ def build_experiment_config(training_parameters: dict) -> experiments.Experiment
 
   # Create an environment factory.
   def environment_factory(seed: int) -> dm_env.Environment:
-    env_variables = json.load(open(training_parameters['env_config_file'], 'r'))
+    env_variables = read_config_file(training_parameters['env_config_file'])
     return BaseEnvironment(env_variables=env_variables, seed=seed, actions=training_parameters['actions'].get_all_actions())
 
   # Configure the agent.
