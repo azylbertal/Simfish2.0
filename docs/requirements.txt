@@ -18,7 +18,6 @@ dm-tree==0.1.8
 scipy==1.10.1
 protobuf==3.20.3
 scikit-image==0.21.0
-pymunk==6.5.1
 pybind11==3.0.0
 matplotlib==3.7.2
 sphinx

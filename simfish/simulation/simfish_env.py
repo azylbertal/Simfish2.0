@@ -14,12 +14,13 @@
 
 import h5py
 import numpy as np
-import pymunk
 import dm_env
 from dm_env import specs
 
 from .arena import Arena
 from .fish import Fish
+from .body import Body, moment_for_circle
+from . import physics_core
 from acme.wrappers import observation_action_reward
 from .constants import PHYS_DAMP, LARGE_MASS, SMALL_MASS
 
@@ -42,10 +43,6 @@ class BaseEnvironment(dm_env.Environment):
 
         self.arena = Arena(self.env_variables, rng=self.rng)
         self.dark_row = int(self.env_variables['arena_height'] * self.env_variables['arena_dark_fraction'])
-
-        self.space = pymunk.Space()
-        self.space.gravity = pymunk.Vec2d(0.0, 0.0)
-        self.space.damping = PHYS_DAMP
 
         self.fish = Fish(env_variables=env_variables, max_uv_range=self.max_uv_range, rng=self.rng, actions=actions)       
         if "prey_stim_file" in self.env_variables:
@@ -72,19 +69,22 @@ class BaseEnvironment(dm_env.Environment):
         self.capture_end = self.capture_start + self.capture_fraction
 
 
-        self.space.add(self.fish.body, self.fish.mouth, self.fish.head, self.fish.tail)
-
         self.prey_impulse_slow = self.env_variables["prey_velocity_slow"] * SMALL_MASS * (1 - PHYS_DAMP ** self.phys_dt)
         self.prey_impulse_fast = self.env_variables["prey_velocity_fast"] * SMALL_MASS * (1 - PHYS_DAMP ** self.phys_dt)
         self.prey_impulse_jump = self.env_variables["prey_velocity_jump"] * SMALL_MASS * (1 - PHYS_DAMP ** self.phys_dt)
-        self.prey_inertia = pymunk.moment_for_circle(SMALL_MASS, 0, self.env_variables['prey_radius'], (0, 0))
+        self.prey_inertia = moment_for_circle(SMALL_MASS, 0, self.env_variables['prey_radius'], (0, 0))
 
         self.predator_impulse = self.env_variables["predator_velocity"] * LARGE_MASS * (1 - PHYS_DAMP ** self.phys_dt)
-        self.predator_inertia = pymunk.moment_for_circle(LARGE_MASS, 0, self.env_variables['predator_radius'], (0, 0))
+        self.predator_inertia = moment_for_circle(LARGE_MASS, 0, self.env_variables['predator_radius'], (0, 0))
 
-        self.prey_shapes = []
-        self.prey_cloud_wall_shapes = []
-        self.predator_shape = None
+        # Shape ids as chipmunk assigned them (sequentially, as shapes were added to the space):
+        # fish mouth/head/tail = 0, 1, 2, arena walls = 3..6, then prey, cloud walls and predators
+        # in creation order. The physics core uses them to reproduce pymunk's broadphase order.
+        self._next_shape_id = 3
+        self._predator_shape_id = -1
+        self.prey_cloud_walls = np.zeros((0, 5))
+        self.predator_body = None
+        self._init_prey_arrays()
         self.energy_associated_reward = 0
         self.consumption_associated_reward = 0
         self.salt_associated_reward = 0
@@ -93,7 +93,7 @@ class BaseEnvironment(dm_env.Environment):
         self._prey_escape_p_per_physics_step = 1 - (1-self.env_variables["prey_p_escape"])**(1/self.env_variables["phys_steps_per_sim_step"])
 
         self._create_walls()
-        self._define_collisions()
+        self._create_physics()
 
         self._reset_next_step = True
         self.action_used = np.zeros(self.num_actions)
@@ -126,6 +126,8 @@ class BaseEnvironment(dm_env.Environment):
             self.salt_location = [np.nan, np.nan]
 
         self._clear_environmental_features()
+        self.physics.reset()
+        self.fish.body.state[:] = 0
         self.arena.reset()
 
         self.mask_buffer = []
@@ -191,7 +193,6 @@ class BaseEnvironment(dm_env.Environment):
         self.available_prey = self.env_variables["prey_num"]
 
         self.predator_body = None
-        self.predator_shape = None
         self.predator_target = None
 
         self.last_action = None
@@ -229,66 +230,59 @@ class BaseEnvironment(dm_env.Environment):
 
         return dm_env.restart(self.get_observation(action=0, reward=0.))
 
-    def _define_collisions(self):
-        """Specifies the collisions that occur in the Pymunk simulation."""
+    def _create_physics(self):
+        """Create the C++ physics core (replaces the pymunk Space and its collision handlers).
 
-        # Collision Types:
-        # 1: Edge
-        # 2: Prey
-        # 3: Fish mouth
-        # 4: Sand grains (not implemented yet)
-        # 5: Predator
-        # 6: Fish body
-        # 7: Prey cloud wall
+        Collision rules implemented in physics_core.cpp (formerly pymunk collision handlers):
+          prey  <-> fish mouth   : capture if within the capture window and angle, otherwise touch (prey jumps)
+          prey  <-> fish body    : touch (prey jumps)
+          pred  <-> fish         : touched_predator after immunity period (contact then ignored)
+          fish mouth <-> wall    : _touch_wall / _touch_wall_reflect logic
+          pred  <-> wall         : predator removed
+          prey  <-> pred, fish/pred <-> prey-cloud walls : no collision
+        """
+        ev = self.env_variables
+        params = dict(
+            dt=self.phys_dt, damp=PHYS_DAMP ** self.phys_dt, nsub=int(ev['phys_steps_per_sim_step']),
+            width=float(ev['arena_width']), height=float(ev['arena_height']),
+            fish_mass=self.fish.body.mass, fish_inertia=self.fish.body.moment,
+            mouth_radius=ev['fish_mouth_radius'], head_radius=ev['fish_head_radius'], tail_length=ev['fish_tail_length'],
+            prey_mass=SMALL_MASS, prey_radius=ev['prey_radius'], prey_jump_impulse=self.prey_impulse_jump,
+            prey_escape_p=self._prey_escape_p_per_physics_step, prey_sensing_distance=ev['prey_sensing_distance'],
+            predator_mass=LARGE_MASS, predator_radius=ev['predator_radius'], predator_impulse=self.predator_impulse,
+            capture_start=int(self.capture_start), capture_end=int(self.capture_end),
+            capture_angle=ev['capture_swim_permissive_angle'],
+            wall_bounce=bool(ev['arena_wall_bounce']), test_mode=bool(ev['test_sensory_system']),
+            immunity_steps=int(ev['predator_immunity_steps']),
+            walls=[float(v) for v in self.arena_walls.ravel()],
+        )
+        self.physics = physics_core.Physics(params)
+        self._predator_state = np.zeros(9)
+        self._predator_target = np.zeros(2)
+        self._predator_fresh = False
 
-        self.prey_col = self.space.add_collision_handler(2, 3)
-        self.prey_col.begin = self._prey_touch_mouth
-        self.prey_col2 = self.space.add_collision_handler(2, 6)
-        self.prey_col2.begin = self._prey_touch_body
+    def _init_prey_arrays(self):
+        """Prey physical state lives in arrays updated in place by the physics core."""
+        self.prey_pos = np.zeros((0, 2))
+        self.prey_vel = np.zeros((0, 2))
+        self.prey_angle = np.zeros(0)
+        self.prey_bias = np.zeros((0, 2))                  # solver bias velocities
+        self.prey_contact = np.zeros((0, 3), dtype=np.uint8)   # touching fish mouth/head/tail
+        self.prey_shape_ids = np.zeros(0, dtype=np.int64)
 
-
-        self.pred_col = self.space.add_collision_handler(5, 3)
-        self.pred_col.begin = self.touch_predator
-        self.pred_col2 = self.space.add_collision_handler(5, 6)
-        self.pred_col2.begin = self.touch_predator
-
-        self.edge_col = self.space.add_collision_handler(1, 3)
-
-        if not self.env_variables["arena_wall_bounce"]:
-            self.edge_col.begin = self._touch_wall
-        else:
-            self.edge_col.begin = self._touch_wall_reflect
-
-        self.edge_pred_col = self.space.add_collision_handler(1, 5)
-        self.edge_pred_col.begin = self._remove_predator
-
-        self.prey_pred_col = self.space.add_collision_handler(2, 5)
-        self.prey_pred_col.begin = self.no_collision
-
-        # To prevent the differential wall being hit by fish
-        self.fish_prey_wall = self.space.add_collision_handler(3, 7)
-        self.fish_prey_wall.begin = self.no_collision
-        self.fish_prey_wall2 = self.space.add_collision_handler(6, 7)
-        self.fish_prey_wall2.begin = self.no_collision
-        self.pred_prey_wall2 = self.space.add_collision_handler(5, 7)
-        self.pred_prey_wall2.begin = self.no_collision
+    @property
+    def num_prey(self):
+        return self.prey_angle.shape[0]
 
     def _clear_environmental_features(self):
         """Removes all prey and predators from the simulation"""
-        for i, shp in enumerate(self.prey_shapes):
-            self.space.remove(shp, shp.body)
+        self.prey_cloud_walls = np.zeros((0, 5))
 
-        for i, shp in enumerate(self.prey_cloud_wall_shapes):
-            self.space.remove(shp)
-
-        self.prey_cloud_wall_shapes = []
-
-        if self.predator_shape is not None:
+        if self.predator_body is not None:
             self._remove_predator()
         self.predator_location = None
 
-        self.prey_shapes = []
-        self.prey_bodies = []
+        self._init_prey_arrays()
         self.prey_identifiers = []
         self.paramecia_gaits = []
         if self.env_variables["prey_reproduction_mode"]:
@@ -299,7 +293,7 @@ class BaseEnvironment(dm_env.Environment):
         """
         Handle the reproduction of prey in the environment.
         """
-        num_prey = len(self.prey_bodies)
+        num_prey = self.num_prey
         p_prey_birth = self.env_variables["prey_birth_rate"] * (self.env_variables["prey_num"] - num_prey)
         for cloud in self.prey_cloud_locations:
             if self.rng.random(1) < p_prey_birth:
@@ -331,196 +325,61 @@ class BaseEnvironment(dm_env.Environment):
 
     def _create_prey_cloud_walls(self):
         """
-        Create walls around each prey cloud to contain the prey.
+        Create walls around each prey cloud to contain the prey (they only affect prey).
         """
+        walls = []
+        h = self.env_variables["prey_cloud_region_size"] / 2
         for i in self.prey_cloud_locations:
-            half_cloud_size = (self.env_variables["prey_cloud_region_size"] / 2)
-            wall_edges = [
-                pymunk.Segment(
-                    self.space.static_body,
-                    (i[0] - half_cloud_size, i[1] - half_cloud_size), (i[0] - half_cloud_size, i[1] + half_cloud_size), 1),
-                pymunk.Segment(
-                    self.space.static_body,
-                    (i[0] - half_cloud_size, i[1] + half_cloud_size), (i[0] + half_cloud_size, i[1] + half_cloud_size), 1),
-                pymunk.Segment(
-                    self.space.static_body,
-                    (i[0] + half_cloud_size, i[1] + half_cloud_size), (i[0] + half_cloud_size, i[1] - half_cloud_size), 1),
-                pymunk.Segment(
-                    self.space.static_body,
-                    (i[0] - half_cloud_size, i[1] - half_cloud_size), (i[0] + half_cloud_size, i[1] - half_cloud_size), 1)
-            ]
-            for s in wall_edges:
-                s.friction = 1.
-                s.group = 1
-                s.collision_type = 7
-                self.space.add(s)
-                self.prey_cloud_wall_shapes.append(s)
+            walls += [[i[0] - h, i[1] - h, i[0] - h, i[1] + h, 1],
+                      [i[0] - h, i[1] + h, i[0] + h, i[1] + h, 1],
+                      [i[0] + h, i[1] + h, i[0] + h, i[1] - h, 1],
+                      [i[0] - h, i[1] - h, i[0] + h, i[1] - h, 1]]
+        self.prey_cloud_walls = np.array(walls, dtype=np.float64).reshape(-1, 5)
+        self._next_shape_id += len(walls)
 
     def _create_walls(self):
         """
-        Create walls around the arena to contain the fish.
+        Create walls around the arena to contain the fish (segments with radius, x1, y1, x2, y2, r).
         """
         wall_width = 5
-        static = [
-            pymunk.Segment(
-                self.space.static_body,
-                (0, wall_width), (0, self.env_variables['arena_height']), wall_width),
-            pymunk.Segment(
-                self.space.static_body,
-                (wall_width, self.env_variables['arena_height']),
-                (self.env_variables['arena_width'], self.env_variables['arena_height']),
-                wall_width),
-            pymunk.Segment(
-                self.space.static_body,
-                (self.env_variables['arena_width'] - wall_width, self.env_variables['arena_height']),
-                (self.env_variables['arena_width'] - wall_width, wall_width),
-                wall_width),
-            pymunk.Segment(
-                self.space.static_body,
-                (wall_width, wall_width), (self.env_variables['arena_width'], wall_width), wall_width)
-        ]
-        for s in static:
-            s.friction = 1.
-            s.group = 1
-            s.collision_type = 1
-            self.space.add(s)
-
-    @staticmethod
-    def no_collision(arbiter, space, data):
-        return False
-
-    def _touch_wall_reflect(self, arbiter, space, data):
-        """
-        Handle the reflection of the fish when it touches a wall.
-        """
-        new_position_x, new_position_y = self.fish.body.position
-
-        if new_position_x < 40:  # Wall d
-            new_position_x = 40 + self.env_variables["fish_head_radius"] + \
-                             self.env_variables["fish_tail_length"]
-        elif new_position_x > self.env_variables['arena_width'] - 40:  # wall b
-            new_position_x = self.env_variables['arena_width'] - (
-                    40 + self.env_variables["fish_head_radius"] +
-                    self.env_variables["fish_tail_length"])
-        if new_position_y < 40:  # wall a
-            new_position_y = 40 + self.env_variables["fish_head_radius"] + \
-                             self.env_variables["fish_tail_length"]
-        elif new_position_y > self.env_variables['arena_height'] - 40:  # wall c
-            new_position_y = self.env_variables['arena_height'] - (
-                    40 + self.env_variables["fish_head_radius"] +
-                    self.env_variables["fish_tail_length"])
-
-        new_position = pymunk.Vec2d(new_position_x, new_position_y)
-        self.fish.body.position = new_position
-        self.fish.body.velocity = (0, 0)
-
-        if self.fish.body.angle < np.pi:
-            self.fish.body.angle += np.pi
-        else:
-            self.fish.body.angle -= np.pi
-        self.fish.touched_edge = True
-        return True
-
-    def _touch_wall(self, arbiter, space, data):
-        """
-        Handle the collision of the fish with a wall.
-        """
-        x, y = self.fish.body.position
-        w = self.env_variables["arena_width"]
-        h = self.env_variables["arena_height"]
-        
-        LOWER_BOUND = 8  
-        RESET = 10 
-
-        new_x = x
-        new_y = y
-
-        # Check X boundaries
-        if x < LOWER_BOUND:
-            new_x = RESET
-        elif x > w - (LOWER_BOUND - 1):
-            new_x = w - (RESET - 1)
-
-        # Check Y boundaries
-        if y < LOWER_BOUND:
-            new_y = RESET
-        elif y > h - (LOWER_BOUND - 1):
-            new_y = h - (RESET - 1)
-
-        # Since this is a collision handler, we assume we stop the fish regardless
-        self.fish.body.velocity = (0, 0)
-        
-        # Only update position if we actually moved the fish
-        if new_x != x or new_y != y:
-            self.fish.body.position = pymunk.Vec2d(new_x, new_y)
-
-        self.fish.touched_edge = True
-        self.fish.touched_edge_this_step = True
-        
-        return True
+        w, h = self.env_variables['arena_width'], self.env_variables['arena_height']
+        self.arena_walls = np.array([
+            [0, wall_width, 0, h, wall_width],
+            [wall_width, h, w, h, wall_width],
+            [w - wall_width, h, w - wall_width, wall_width, wall_width],
+            [wall_width, wall_width, w, wall_width, wall_width],
+        ], dtype=np.float64)
+        self._next_shape_id += len(self.arena_walls)
 
     def _create_prey(self, prey_position=None, prey_orientation=None, prey_gait=None, prey_age=None):
         """
         Create a new prey entity in the simulation environment.
-        This method initializes a prey object with physical properties, position, orientation,
-        and behavioral characteristics. The prey can be created at a random location or at a
-        specified position, and can belong to different movement gaits (slow, normal, fast).
         Args:
             prey_position (tuple, optional): The (x, y) coordinates for the prey's initial position.
                 If None, a random position is generated either within the arena or within a prey
                 cloud region based on env_variables['prey_cloud_num']. Defaults to None.
             prey_orientation (float, optional): The initial angle/orientation of the prey in radians.
                 If None, the prey is considered newly created and receives a unique identifier.
-                Defaults to None.
-            prey_gait (int, optional): The movement gait type (0=normal, 1=slow, 2=fast).
-                Only used when prey_orientation is not None. Defaults to None.
+            prey_gait (int, optional): The movement gait type (0=stationary, 1=slow, 2=fast).
+                Only used when prey_orientation is not None.
             prey_age (int, optional): The age of the prey, used when prey_reproduction_mode is enabled.
-                Only used when prey_orientation is not None. Defaults to None.
-        Returns:
-            None
-        Side Effects:
-            - Appends a new pymunk.Body to self.prey_bodies
-            - Appends a new pymunk.Circle to self.prey_shapes
-            - Updates self.prey_identifiers when creating new prey
-            - Updates self.total_prey_created counter for new prey
-            - Appends gait type to self.paramecia_gaits
-            - Appends age to self.prey_ages if reproduction mode is enabled
-            - Adds the prey body and shape to the pymunk space
-        Notes:
-            - New prey (prey_orientation=None) are assigned random positions with margins from arena edges
-            - When prey_cloud_num > 0, new prey spawn within randomly selected cloud regions
-            - Prey shapes have elasticity set to 1.0 and collision_type set to 2
-            - Gait probabilities are determined by env_variables['prey_p_fast'] and env_variables['prey_p_slow']
+                Only used when prey_orientation is not None.
         """
-        self.prey_bodies.append(pymunk.Body(SMALL_MASS, self.prey_inertia))
-        self.prey_shapes.append(pymunk.Circle(self.prey_bodies[-1], self.env_variables['prey_radius']))
-        self.prey_shapes[-1].elasticity = 1.0
-        self.prey_bodies[-1].angle = self.rng.uniform(0, np.pi * 2)
+        angle = self.rng.uniform(0, np.pi * 2)
         if prey_position is None:
             if self.env_variables["prey_cloud_num"] == 0:
-                self.prey_bodies[-1].position = (
-                    self.rng.integers(
-                        self.env_variables['prey_radius'] + self.env_variables['fish_mouth_radius'] + 40,
-                        self.env_variables['arena_width'] - (
-                                self.env_variables['prey_radius'] + self.env_variables['fish_mouth_radius'] +
-                                40)),
-                    self.rng.integers(
-                        self.env_variables['prey_radius'] + self.env_variables['fish_mouth_radius'] + 40,
-                        self.env_variables['arena_height'] - (
-                                self.env_variables['prey_radius'] + self.env_variables['fish_mouth_radius'] +
-                                40)))
+                margin = self.env_variables['prey_radius'] + self.env_variables['fish_mouth_radius'] + 40
+                position = (self.rng.integers(margin, self.env_variables['arena_width'] - margin),
+                            self.rng.integers(margin, self.env_variables['arena_height'] - margin))
             else:
                 cloud = self.rng.choice(self.prey_cloud_locations)
-                self.prey_bodies[-1].position = (
-                    self.rng.integers(low=cloud[0] - (self.env_variables["prey_cloud_region_size"] / 2),
-                                      high=cloud[0] + (self.env_variables["prey_cloud_region_size"] / 2)),
-                    self.rng.integers(low=cloud[1] - (self.env_variables["prey_cloud_region_size"] / 2),
-                                      high=cloud[1] + (self.env_variables["prey_cloud_region_size"] / 2))
-                )
+                half = self.env_variables["prey_cloud_region_size"] / 2
+                position = (self.rng.integers(low=cloud[0] - half, high=cloud[0] + half),
+                            self.rng.integers(low=cloud[1] - half, high=cloud[1] + half))
         else:
-            self.prey_bodies[-1].position = prey_position
+            position = prey_position
             if prey_orientation is not None:
-                self.prey_bodies[-1].angle = prey_orientation
+                angle = prey_orientation
 
         if prey_orientation is None:
             # When is a new prey being created
@@ -533,13 +392,17 @@ class BaseEnvironment(dm_env.Environment):
             if self.env_variables["prey_reproduction_mode"]:
                 self.prey_ages.append(0)
         else:
-
             self.paramecia_gaits.append(int(prey_gait))
             if self.env_variables["prey_reproduction_mode"]:
                 self.prey_ages.append(int(prey_age))
 
-        self.prey_shapes[-1].collision_type = 2
-        self.space.add(self.prey_bodies[-1], self.prey_shapes[-1])
+        self.prey_pos = np.vstack([self.prey_pos, np.asarray(position, dtype=np.float64).reshape(1, 2)])
+        self.prey_vel = np.vstack([self.prey_vel, np.zeros((1, 2))])
+        self.prey_angle = np.append(self.prey_angle, angle)
+        self.prey_bias = np.vstack([self.prey_bias, np.zeros((1, 2))])
+        self.prey_contact = np.vstack([self.prey_contact, np.zeros((1, 3), dtype=np.uint8)])
+        self.prey_shape_ids = np.append(self.prey_shape_ids, self._next_shape_id)
+        self._next_shape_id += 1
 
     def _check_proximity(self, feature_position, sensing_distance):
         """
@@ -560,161 +423,57 @@ class BaseEnvironment(dm_env.Environment):
         """
         Check if the fish is within the sensing distance of any prey.
         """
-        all_prey_positions = np.array([pr.position for pr in self.prey_bodies])
+        d = self.prey_pos - self.fish.body.position[None, :]
+        return np.hypot(d[:, 0], d[:, 1]) < sensing_distance
 
-        fish_position = np.expand_dims(np.array(self.fish.body.position), 0)
-        fish_prey_vectors = all_prey_positions - fish_position
-
-        fish_prey_distances = ((fish_prey_vectors[:, 0] ** 2) + (fish_prey_vectors[:, 1] ** 2)) ** 0.5
-        within_range = fish_prey_distances < sensing_distance
-        return within_range
-
-    def _move_prey(self, micro_step):
+    def _prepare_prey_step(self):
         """
-        Move all prey in the environment according to their current gaits and behaviors.
-        This method updates prey positions and orientations based on their movement patterns,
-        which include slow, fast, and stationary gaits. Prey can also respond to stimuli such
-        as being touched by the fish or sensing the fish nearby.
-        Parameters
-        ----------
-        micro_step : int
-            The current micro-step within a full simulation step. Certain operations like
-            gait switching and angle changes only occur when micro_step is 0.
-        Notes
-        -----
-        The method performs the following operations:
-        - Applies impulses based on current gait (slow, fast, or stationary)
-        - Adds jump impulse if prey was touched by fish (when fish hasn't consumed prey)
-        - Updates gaits probabilistically once per step (micro_step == 0)
-        - Applies random angle changes including occasional large turns
-        - Checks proximity to fish for escape behavior
-        - Triggers escape impulses when prey sense nearby fish
-        The prey movement is deterministic within each micro-step but probabilistic across
-        full steps, with behavior controlled by various environment variables (prey_p_switch,
-        prey_p_slow, prey_p_fast, prey_max_turning_angle, prey_p_large_turn, etc.).
+        Once-per-step prey behaviour (formerly the micro_step == 0 part of _move_prey): probabilistic
+        gait switching and random turns. Returns the per-prey swim impulses for the first physics
+        substep (old gaits, as before) and for the remaining substeps (new gaits). The per-substep
+        parts (touch jumps, escape jumps, applying impulses) run inside the physics core.
         """
-        if len(self.prey_bodies) == 0:
-            return
+        n = self.num_prey
+        impulse_types = np.array([0, self.prey_impulse_slow, self.prey_impulse_fast])
+        if n == 0:
+            return np.zeros(0), np.zeros(0)
+        imp_first = impulse_types[np.asarray(self.paramecia_gaits, dtype=int)]
 
-        # Generate impulses
-        impulse_types = [0, self.prey_impulse_slow, self.prey_impulse_fast]
-        impulses = [impulse_types[gait] for gait in self.paramecia_gaits]
-        if not self.fish.prey_consumed:
-            for touched_index in self.touched_prey_indices: # Impulse from being touched by fish
-                impulses[touched_index] += self.prey_impulse_jump
+        gaits_to_switch = self.rng.random(n) < self.env_variables["prey_p_switch"]
+        switch_to = self.rng.choice([0, 1, 2], n,
+                                    p=[1 - (self.env_variables["prey_p_slow"] + self.env_variables["prey_p_fast"]),
+                                       self.env_variables["prey_p_slow"], self.env_variables["prey_p_fast"]])
+        self.paramecia_gaits = [switch_to[i] if gaits_to_switch[i] else old_gait for i, old_gait in
+                                enumerate(self.paramecia_gaits)]
 
-        # Do once per step.
-        if micro_step == 0:
-            gaits_to_switch = self.rng.random(len(self.prey_shapes)) < self.env_variables["prey_p_switch"]
-            switch_to = self.rng.choice([0, 1, 2], len(self.prey_shapes),
-                                         p=[1 - (self.env_variables["prey_p_slow"] + self.env_variables["prey_p_fast"]),
-                                            self.env_variables["prey_p_slow"], self.env_variables["prey_p_fast"]])
-            self.paramecia_gaits = [switch_to[i] if gaits_to_switch[i] else old_gait for i, old_gait in
-                                    enumerate(self.paramecia_gaits)]
+        angle_changes = self.rng.uniform(-self.env_variables['prey_max_turning_angle'],
+                                         self.env_variables['prey_max_turning_angle'], n)
+        large_turns = self.rng.uniform(-np.pi, np.pi, n)
+        large_turns_implemented = self.rng.random(n) < self.env_variables["prey_p_large_turn"]
+        self.prey_angle = self.prey_angle + angle_changes + (large_turns * large_turns_implemented)
 
-            # Angles of change
-            angle_changes = self.rng.uniform(-self.env_variables['prey_max_turning_angle'],
-                                              self.env_variables['prey_max_turning_angle'],
-                                              len(self.prey_shapes))
+        imp_rest = impulse_types[np.asarray(self.paramecia_gaits, dtype=int)]
+        return imp_first, imp_rest
 
-            # Large angle changes
-            large_turns = self.rng.uniform(-np.pi, np.pi, len(self.prey_shapes))
-            large_turns_implemented = self.rng.random(len(self.prey_shapes)) < self.env_variables["prey_p_large_turn"]
-            angle_changes = angle_changes + (large_turns * large_turns_implemented)
-
-            self.prey_within_range = self._check_proximity_all_prey(self.env_variables["prey_sensing_distance"])
-
-        for i, prey_body in enumerate(self.prey_bodies):
-            if micro_step == 0:
-                prey_body.angle = prey_body.angle + angle_changes[i]
-            prey_body.apply_impulse_at_local_point((impulses[i], 0))
-
-            if self.prey_within_range[i]:
-                # Motion from prey escape
-                if self.rng.random() < self._prey_escape_p_per_physics_step:
-                    prey_body.apply_impulse_at_local_point((self.prey_impulse_jump, 0))
-
-
-
-    def _prey_touch_mouth(self, arbiter, space, data):
-        """Handle the event when prey touches the mouth of the fish, specifically check if the capture is valid."""
-        valid_capture = False
-
-        for i, shp in enumerate(self.prey_shapes):
-            if shp == arbiter.shapes[0]:
-                touched_prey_index = i
-                break
-                
-        if self.fish.capture_possible:
-            # Check if angles line up.
-            prey_position = self.prey_bodies[touched_prey_index].position
-            fish_position = self.fish.body.position
-
-            # vector from fish to prey
-            vector = prey_position - fish_position  # Taking fish as origin
-
-            raw_diff = np.arctan2(vector[1], vector[0]) - self.fish.body.angle
-            angle_diff = np.arctan2(np.sin(raw_diff), np.cos(raw_diff))
-            if np.abs(angle_diff) < self.env_variables["capture_swim_permissive_angle"]:
-                valid_capture = True
-                self._remove_prey(touched_prey_index)
-
-        if valid_capture:
-            self.prey_caught += 1
-            self.fish.prey_consumed = True
-            self.prey_consumed_this_step = True
-            return False
-        else:
-            self.touched_prey_indices.append(touched_prey_index)
-            return True
-    
-    def _prey_touch_body(self, arbiter, space, data):
-        """Handle the event when prey touches the body of the fish (for potential escape)."""
-        touched_prey_index = None
-        for i, shp in enumerate(self.prey_shapes):
-            if shp == arbiter.shapes[0]:
-                touched_prey_index = i
-                break
-        if touched_prey_index is None: # already removed (prey touched mouth first)
-            return True
-        self.touched_prey_indices.append(touched_prey_index)
-        return True
-    
     def _remove_prey(self, prey_index):
         """Remove prey from the simulation."""
-        self.space.remove(self.prey_shapes[prey_index], self.prey_shapes[prey_index].body)
-        del self.prey_shapes[prey_index]
-        del self.prey_bodies[prey_index]
+        self._remove_prey_mask(np.arange(self.num_prey) != prey_index)
+
+    def _remove_prey_mask(self, keep):
+        """Keep only the prey where `keep` is True."""
+        keep = np.asarray(keep, dtype=bool)
+        self.prey_pos = self.prey_pos[keep]
+        self.prey_vel = self.prey_vel[keep]
+        self.prey_angle = self.prey_angle[keep]
+        self.prey_bias = self.prey_bias[keep]
+        self.prey_contact = self.prey_contact[keep]
+        self.prey_shape_ids = self.prey_shape_ids[keep]
+        idx = np.flatnonzero(keep)
         if self.env_variables["prey_reproduction_mode"]:
-            del self.prey_ages[prey_index]
-        del self.paramecia_gaits[prey_index]
-        del self.prey_identifiers[prey_index]
-        while True:
-            if prey_index in self.touched_prey_indices:
-                self.touched_prey_indices.remove(prey_index)
-            else:
-                break
+            self.prey_ages = [self.prey_ages[i] for i in idx]
+        self.paramecia_gaits = [self.paramecia_gaits[i] for i in idx]
+        self.prey_identifiers = [self.prey_identifiers[i] for i in idx]
 
-    def _move_predator(self):
-        """Move the predator towards its target (original fish location)."""
-        if self._check_predator_at_target() or self._check_predator_outside_walls():
-            self._remove_predator()
-        else:
-            self.predator_body.angle = np.pi / 2 - np.arctan2(
-                self.predator_target[0] - self.predator_body.position[0],
-                self.predator_target[1] - self.predator_body.position[1])
-            self.predator_body.apply_impulse_at_local_point((self.predator_impulse, 0))
-
-    def touch_predator(self, arbiter, space, data):
-        """Handle the event when the fish touches the predator."""
-        if self.env_variables["test_sensory_system"]:
-            self._remove_predator()
-        if self.num_steps > self.env_variables['predator_immunity_steps']:
-            self.fish.touched_predator = True
-            return False
-        else:
-            return True
-        
     def get_predator_angles_distance(self):
         """
         Get the angles and distance to the predator for visual processing.
@@ -792,9 +551,10 @@ class BaseEnvironment(dm_env.Environment):
 
     def _create_predator(self):
         """Create the predator."""
-        self.predator_body = pymunk.Body(LARGE_MASS, self.predator_inertia)
-        self.predator_shape = pymunk.Circle(self.predator_body, self.env_variables['predator_radius'])
-        self.predator_shape.elasticity = 1.0
+        self.predator_body = Body(LARGE_MASS, self.predator_inertia)
+        self._predator_fresh = True
+        self._predator_shape_id = self._next_shape_id
+        self._next_shape_id += 1
 
         fish_position = self.fish.body.position
 
@@ -814,35 +574,9 @@ class BaseEnvironment(dm_env.Environment):
 
         self.predator_location = (x_position, y_position)
 
-        self.predator_shape.collision_type = 5
-        self.predator_shape.filter = pymunk.ShapeFilter(
-            mask=pymunk.ShapeFilter.ALL_MASKS() ^ 2)  # Category 2 objects cant collide with predator
 
-        self.space.add(self.predator_body, self.predator_shape)
-
-    def _check_predator_outside_walls(self):
-        x_position, y_position = self.predator_body.position[0], self.predator_body.position[1]
-        if x_position < 0:
-            return True
-        elif x_position > self.env_variables["arena_width"]:
-            return True
-        if y_position < 0:
-            return True
-        elif y_position > self.env_variables["arena_height"]:
-            return True
-
-    def _check_predator_at_target(self):
-        if (round(self.predator_body.position[0]), round(self.predator_body.position[1])) == (
-                round(self.predator_target[0]), round(self.predator_target[1])):
-            self.predator_attacks_avoided += 1
-            return True
-        else:
-            return False
-
-    def _remove_predator(self, arbiter=None, space=None, data=None):
+    def _remove_predator(self):
         if self.predator_body is not None:
-            self.space.remove(self.predator_shape, self.predator_shape.body)
-            self.predator_shape = None
             self.predator_body = None
             self.predator_location = None
             self.predator_target = None
@@ -850,15 +584,12 @@ class BaseEnvironment(dm_env.Environment):
                 self.survived_attack = True
         return False
 
-
     def _bring_fish_in_bounds(self):
         """Bring the fish back into the arena bounds if it goes out."""
-        if self.fish.body.position[0] < 4 or self.fish.body.position[1] < 4 or \
-                self.fish.body.position[0] > self.env_variables["arena_width"] - 4 or \
-                self.fish.body.position[1] > self.env_variables["arena_height"] - 4:
-            new_position = pymunk.Vec2d(np.clip(self.fish.body.position[0], 6, self.env_variables["arena_width"] - 30),
-                                        np.clip(self.fish.body.position[1], 6, self.env_variables["arena_height"] - 30))
-            self.fish.body.position = new_position
+        x, y = self.fish.body.position
+        if x < 4 or y < 4 or x > self.env_variables["arena_width"] - 4 or y > self.env_variables["arena_height"] - 4:
+            self.fish.body.position = (np.clip(x, 6, self.env_variables["arena_width"] - 30),
+                                       np.clip(y, 6, self.env_variables["arena_height"] - 30))
 
     def get_info(self):
         """Get the current information of the simulation for logging or debugging."""
@@ -866,8 +597,8 @@ class BaseEnvironment(dm_env.Environment):
             'fish_x': [self.fish.body.position[0]],
             'fish_y': [self.fish.body.position[1]],
             'fish_angle': [self.fish.body.angle],
-            'prey_x': [[pr.position[0] for pr in self.prey_bodies]],
-            'prey_y': [[pr.position[1] for pr in self.prey_bodies]],
+            'prey_x': [self.prey_pos[:, 0].tolist()],
+            'prey_y': [self.prey_pos[:, 1].tolist()],
             'predator_x': [self.predator_body.position[0]] if self.predator_body else [0],
             'predator_y': [self.predator_body.position[1]] if self.predator_body else [0],
             'event_consumed_prey': [self.prey_consumed_this_step],
@@ -897,29 +628,12 @@ class BaseEnvironment(dm_env.Environment):
         if self._is_predator_spawned():
             self._create_predator()
 
-        for micro_step in range(self.env_variables['phys_steps_per_sim_step']):
-            self.touched_prey_indices = []
-
-    
-            if self.fish.making_capture and self.capture_start <= micro_step <= self.capture_end:
-                self.fish.capture_possible = True
-            else:
-                self.fish.capture_possible = False
-
-
-            self.space.step(self.phys_dt)
-            self._move_prey(micro_step)
-            if self.predator_body is not None:
-                self._move_predator()
-
-            if self.fish.prey_consumed:
-                if len(self.prey_shapes) == 0:
-                    done = True
-                    self.recent_cause_of_death = "Prey-All-Eaten"
-
-                self.fish.prey_consumed = False
-            if self.fish.touched_edge:
-                self.fish.touched_edge = False
+        self._physics_step()
+        if self.fish.prey_consumed:
+            if self.num_prey == 0:
+                done = True
+                self.recent_cause_of_death = "Prey-All-Eaten"
+            self.fish.prey_consumed = False
 
         if self.fish.touched_predator:
             self.event_captured_by_predator = True
@@ -974,7 +688,7 @@ class BaseEnvironment(dm_env.Environment):
             for i, age in enumerate(self.prey_ages):
                 if age > self.env_variables["prey_safe_duration"] and\
                         self.rng.random(1) < self.env_variables["prey_p_death"]:
-                    if not self._check_proximity(self.prey_bodies[i].position, 200):
+                    if not self._check_proximity(self.prey_pos[i], 200):
                         self._remove_prey(i)
                         self.available_prey -= 1
 
@@ -990,6 +704,37 @@ class BaseEnvironment(dm_env.Environment):
             return dm_env.termination(reward=reward, observation=observation)
         else:
             return dm_env.transition(reward=reward, observation=observation)
+
+    def _physics_step(self):
+        """Advance the physics by one simulation step (all physics substeps) in the C++ core."""
+        imp_first, imp_rest = self._prepare_prey_step()
+        if self.predator_body is not None:
+            self._predator_state = self.predator_body.state
+            self._predator_target[:] = self.predator_target
+        alive = np.ones(self.num_prey, dtype=np.uint8)
+        out = self.physics.step(
+            self.fish.body.state, self.prey_pos, self.prey_vel, self.prey_angle, alive,
+            imp_first, imp_rest, self.prey_bias, self.prey_contact,
+            np.asarray(self.prey_identifiers, dtype=np.int64), self.prey_shape_ids,
+            self._predator_state, self.predator_body is not None, self._predator_fresh, self._predator_shape_id,
+            self._predator_target,
+            self.prey_cloud_walls.ravel(), bool(self.fish.making_capture), int(self.num_steps),
+            int(self.rng.integers(0, 2 ** 63)))
+
+        self._predator_fresh = False
+        if out["n_captured"] > 0:
+            self.prey_caught += out["n_captured"]
+            self.fish.prey_consumed = True
+            self.prey_consumed_this_step = True
+            self._remove_prey_mask(alive.astype(bool))
+        if out["touched_edge_this_step"]:
+            self.fish.touched_edge_this_step = True
+        if out["touched_predator"]:
+            self.fish.touched_predator = True
+        if out["predator_at_target"]:
+            self.predator_attacks_avoided += 1
+        if out["predator_removed"]:
+            self._remove_predator()
 
     def observation_spec(self) -> specs.BoundedArray:
         """Returns the observation spec."""
@@ -1073,7 +818,7 @@ class BaseEnvironment(dm_env.Environment):
         else:
             predator_bodies = np.array([])
 
-        prey_locations = [i.position for i in self.prey_bodies]
+        prey_locations = list(self.prey_pos)
         if self.prey_stim_locations is not None:
             step_stim_locations = [self.prey_stim_locations[ii, self.num_steps-1, :] for ii in range(self.prey_stim_locations.shape[0])]
             # remove

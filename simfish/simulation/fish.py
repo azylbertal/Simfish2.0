@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import numpy as np
-import pymunk
+from .body import Body, moment_for_circle
 from .constants import MEDIUM_MASS, PHYS_DAMP, PIXELS_PER_MM
 from .eye import Eye
 
@@ -22,18 +22,16 @@ class Fish:
     A class representing a fish agent in a 2D physics-based simulation environment.
     The Fish class models a fish with physical properties (body, head, mouth, tail), visual
     perception through two eyes, energy management, and action execution capabilities. It uses
-    the pymunk physics engine for realistic movement and collision detection.
+    a minimal C++ physics core (physics_core) for movement and collision detection.
     Attributes:
         max_uv_range (float): Maximum range for UV light perception.
         env_variables (dict): Dictionary containing environment configuration parameters.
-        body (pymunk.Body): The physics body representing the fish.
+        body (Body): The physics body representing the fish.
         rng (numpy.random.Generator): Random number generator for stochastic actions.
         actions (list): List of available actions the fish can perform.
         num_actions (int): Number of available actions.
         distance_to_impulse_factor (float): Conversion factor from distance to physics impulse.
-        mouth (pymunk.Circle): Circular collision shape representing the fish's mouth.
-        head (pymunk.Circle): Circular collision shape representing the fish's head.
-        tail (pymunk.Poly): Polygonal collision shape representing the fish's tail.
+        mouth_radius, head_radius, tail_length (float): Collision geometry of mouth, head and tail.
         verg_angle (float): Vergence angle between the two eyes in radians.
         retinal_field (float): Visual field angle for each eye in radians.
         conv_state (int): Current convergence state of the eyes.
@@ -64,10 +62,10 @@ class Fish:
     def __init__(self, env_variables, max_uv_range, rng, actions):
 
         # For the purpose of producing a calibration curve.
-        fish_inertia = pymunk.moment_for_circle(MEDIUM_MASS, 0, env_variables['fish_head_radius'], (0, 0))
+        fish_inertia = moment_for_circle(MEDIUM_MASS, 0, env_variables['fish_head_radius'], (0, 0))
         self.max_uv_range = max_uv_range
         self.env_variables = env_variables
-        self.body = pymunk.Body(MEDIUM_MASS, fish_inertia)
+        self.body = Body(MEDIUM_MASS, fish_inertia)
         self.rng = rng
         self.actions = actions
         self.num_actions = len(actions)
@@ -75,25 +73,11 @@ class Fish:
         phys_dt = self.env_variables['sim_step_duration_seconds'] / self.env_variables['phys_steps_per_sim_step']
         self.distance_to_impulse_factor = PIXELS_PER_MM * MEDIUM_MASS * (1 - PHYS_DAMP ** phys_dt) / phys_dt
 
-        # Mouth
-        self.mouth = pymunk.Circle(self.body, env_variables['fish_mouth_radius'], offset=(0, 0))
-        self.mouth.elasticity = 1.0
-        self.mouth.collision_type = 3
-
-        # Head
-        self.head = pymunk.Circle(self.body, env_variables['fish_head_radius'],
-                                  offset=(-env_variables['fish_head_radius'], 0))
-        self.head.elasticity = 1.0
-        self.head.collision_type = 6
-
-        # # Tail
-        tail_coordinates = ((-env_variables['fish_head_radius'], 0),
-                            (-env_variables['fish_head_radius'], - env_variables['fish_head_radius']),
-                            (-env_variables['fish_head_radius'] - env_variables['fish_tail_length'], 0),
-                            (-env_variables['fish_head_radius'], env_variables['fish_head_radius']))
-        self.tail = pymunk.Poly(self.body, tail_coordinates)
-        self.tail.elasticity = 1.0
-        self.tail.collision_type = 6
+        # Collision geometry (used by the physics core): mouth circle at (0, 0), head circle at
+        # (-head_radius, 0), tail triangle extending tail_length behind the head.
+        self.mouth_radius = env_variables['fish_mouth_radius']
+        self.head_radius = env_variables['fish_head_radius']
+        self.tail_length = env_variables['fish_tail_length']
 
         # Init visual fields.
         self.verg_angle = env_variables['eyes_verg_angle'] * (np.pi / 180)

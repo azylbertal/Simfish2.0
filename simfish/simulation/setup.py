@@ -19,6 +19,13 @@ ext_modules = [
         include_dirs=[pybind11.get_include()],
         define_macros=[("PYBIND11_DETAILED_ERROR_MESSAGES", None)],  # Better error messages
     ),
+    # Physics engine (replaces pymunk). No -ffast-math, to keep the integration deterministic.
+    Pybind11Extension(
+        "physics_core",
+        ["physics_core.cpp"],
+        cxx_std=17,
+        extra_compile_args=["-O3"],
+    ),
 ]
 
 setup(

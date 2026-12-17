@@ -12,6 +12,14 @@ simulation.arena module
    :undoc-members:
    :show-inheritance:
 
+simulation.body module
+----------------------
+
+.. automodule:: simulation.body
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 simulation.constants module
 ---------------------------
 
@@ -48,6 +56,14 @@ simulation.geometry module
 --------------------------
 
 .. automodule:: simulation.geometry
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+simulation.physics\_core module
+--------------------------------
+
+.. automodule:: simulation.physics_core
    :members:
    :undoc-members:
    :show-inheritance:
