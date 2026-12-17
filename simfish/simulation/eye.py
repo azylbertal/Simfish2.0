@@ -191,10 +191,12 @@ class Eye:
 
         corrected_uv_pr_angles = np.arctan2(np.sin(self.uv_photoreceptor_angles + fish_angle),
                                                                 np.cos(self.uv_photoreceptor_angles + fish_angle))
-        eye_FOV_x = eye_x + (uv_lum_mask.shape[1] - 1) / 2
-        eye_FOV_y = eye_y + (uv_lum_mask.shape[0] - 1) / 2
+        g_lum, scat, top, left = uv_lum_mask  # lazy FOV view: (global image, scatter table, fov top, fov left)
+        dim = scat.shape[0]
+        eye_FOV_x = eye_x + (dim - 1) / 2
+        eye_FOV_y = eye_y + (dim - 1) / 2
 
-        uv_readings = self.water_uv_scatter * np.expand_dims(geometry.ray_sum(uv_lum_mask, (eye_FOV_y, eye_FOV_x), corrected_uv_pr_angles), axis=1)
+        uv_readings = self.water_uv_scatter * np.expand_dims(geometry.ray_sum_fov(g_lum, scat, top, left, (eye_FOV_y, eye_FOV_x), corrected_uv_pr_angles), axis=1)
         red_readings = np.zeros((self.channel_photoreceptor_num, 2))
         for ii, view_elevation in enumerate(self.viewing_elevations):
             red_readings[:, ii] = geometry.read_elevation(self.fish_elevation, masked_arena_pixels, eye_x, eye_y, view_elevation, fish_angle,
@@ -202,15 +204,10 @@ class Eye:
 
         uv_items = prey_positions
         if len(uv_items) > 0:
-            proj_uv_readings = geometry.read_prey_proj(max_uv_range=self.max_uv_range,
-                                                       prey_diameter=self.prey_diameter,
-                                                       eye_x=eye_x,
-                                                        eye_y=eye_y,
-                                                        uv_pr_angles=self.uv_photoreceptor_angles,
-                                                        fish_angle=fish_angle,
-                                                        rf_size=self.uv_photoreceptor_rf_size,
-                                                        lum_mask=uv_lum_mask,
-                                                        prey_pos=np.array(uv_items))
+            proj_uv_readings = geometry.read_prey_proj_fov(self.max_uv_range, self.prey_diameter, eye_x, eye_y,
+                                                           self.uv_photoreceptor_angles, fish_angle,
+                                                           self.uv_photoreceptor_rf_size, g_lum, scat, top, left,
+                                                           np.asarray(uv_items, dtype=np.float64))
             proj_uv_readings *= self.uv_object_intensity
 
             uv_readings += proj_uv_readings

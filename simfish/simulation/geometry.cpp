@@ -415,6 +415,108 @@ py::array_t<double> read_prey_proj_cpp(
 }
 
 
+
+// ---------------------------------------------------------------------------
+// Optimised variants: read directly from the global arena image + FOV offset,
+// never materialising the (2R+1)^2 masked FOV image; O(1) angular bin lookup.
+// ---------------------------------------------------------------------------
+struct FovView {
+    const double* g; int grows, gcols;      // global image
+    const double* sc; int dim;              // local scatter table (dim x dim)
+    int top, left;                          // full FOV origin in global coords (may be <0)
+    inline double at(int r, int c) const {  // r,c in local FOV coords
+        if (r < 0 || r >= dim || c < 0 || c >= dim) return 0.0;
+        int gr = r + top, gc = c + left;
+        if (gr < 0 || gr >= grows || gc < 0 || gc >= gcols) return 0.0;
+        return g[(size_t)gr * gcols + gc] * sc[(size_t)r * dim + c];
+    }
+};
+static FovView make_view(py::array_t<double, py::array::c_style | py::array::forcecast>& g,
+                         py::array_t<double, py::array::c_style | py::array::forcecast>& sc,
+                         int top, int left) {
+    auto gb = g.request(); auto sb = sc.request();
+    return FovView{(const double*)gb.ptr, (int)gb.shape[0], (int)gb.shape[1],
+                   (const double*)sb.ptr, (int)sb.shape[0], top, left};
+}
+
+py::array_t<double> ray_sum_fov(
+    py::array_t<double, py::array::c_style | py::array::forcecast> global_img,
+    py::array_t<double, py::array::c_style | py::array::forcecast> scatter,
+    int top, int left, std::pair<double, double> start_coord,
+    py::array_t<double, py::array::c_style | py::array::forcecast> angles_input, double step_size = 0.5) {
+    FovView v = make_view(global_img, scatter, top, left);
+    int rows = v.dim, cols = v.dim;
+    auto ab = angles_input.request(); const double* ang = (const double*)ab.ptr; int n = ab.shape[0];
+    auto result = py::array_t<double>(n); double* out = (double*)result.request().ptr;
+    double sr = start_coord.first, scol = start_coord.second;
+    if (sr < 0 || sr >= rows || scol < 0 || scol >= cols) { std::fill_n(out, n, 0.0); return result; }
+    for (int a = 0; a < n; ++a) {
+        double dy = std::sin(ang[a]), dx = std::cos(ang[a]);
+        double sx = dx > 0 ? (cols - 1 - scol) / dx : (dx < 0 ? -scol / dx : INFINITY);
+        double sy = dy > 0 ? (rows - 1 - sr) / dy : (dy < 0 ? -sr / dy : INFINITY);
+        double max_steps = std::max(0.0, std::min(sx, sy));
+        if (max_steps <= 0) { out[a] = v.at((int)sr, (int)scol); continue; }
+        int num_steps = (int)(max_steps / step_size) + 1;
+        double sum = 0.0; int pr = -1, pc = -1;
+        for (int s = 0; s < num_steps; ++s) {
+            double t = (s * max_steps) / std::max(1, num_steps - 1);
+            if (t > max_steps) break;
+            int r = (int)std::round(sr + t * dy), c = (int)std::round(scol + t * dx);
+            if (r >= 0 && r < rows && c >= 0 && c < cols && (r != pr || c != pc)) {
+                sum += v.at(r, c); pr = r; pc = c;
+            }
+        }
+        out[a] = sum;
+    }
+    return result;
+}
+
+// closest index on uniform grid x_i = x0 + i*h, i in [0,n), identical tie-breaking to linear scan
+static inline int closest_uniform(double x0, double h, int n, double target) {
+    int k = (int)std::floor((target - x0) / h + 0.5);
+    int best = std::max(0, std::min(n - 1, k - 1)); double bd = std::abs((x0 + best * h) - target);
+    for (int j = best + 1; j <= std::min(n - 1, k + 1); ++j) {
+        double d = std::abs((x0 + j * h) - target); if (d < bd) { bd = d; best = j; }
+    }
+    if (k - 1 > n - 1) best = n - 1;
+    return best;
+}
+
+py::array_t<double> read_prey_proj_fov(
+    double max_uv_range, double prey_diameter, double eye_x, double eye_y,
+    py::array_t<double, py::array::c_style | py::array::forcecast> uv_pr_angles, double fish_angle, double rf_size,
+    py::array_t<double, py::array::c_style | py::array::forcecast> global_lum,
+    py::array_t<double, py::array::c_style | py::array::forcecast> scatter, int top, int left,
+    py::array_t<double, py::array::c_style | py::array::forcecast> prey_pos) {
+    const double h = 0.001, x0 = -M_PI;
+    const int n = (int)((2 * M_PI + h) / h);
+    FovView v = make_view(global_lum, scatter, top, left);
+    int rows = v.dim, cols = v.dim;
+    auto pb = prey_pos.request(); const double* pp = (const double*)pb.ptr; int np_ = pb.shape[0];
+    double ex = eye_x + (cols - 1) / 2.0, ey = eye_y + (rows - 1) / 2.0;
+    std::vector<double> diff(n + 1, 0.0);
+    for (int i = 0; i < np_; ++i) {
+        double px = pp[2 * i], py_ = pp[2 * i + 1];
+        double rx = px - ex, ry = py_ - ey, rho = std::sqrt(rx * rx + ry * ry);
+        if (!(rho < max_uv_range - 1)) continue;
+        double th = std::atan2(ry, rx) - fish_angle; th = std::atan2(std::sin(th), std::cos(th));
+        double ha = std::atan(prey_diameter / (2 * rho));
+        int yi = std::max(0, std::min((int)std::floor(py_) - 1, rows - 1));
+        int xi = std::max(0, std::min((int)std::floor(px) - 1, cols - 1));
+        double b = v.at(yi, xi);
+        int l = closest_uniform(x0, h, n, th - ha), r = closest_uniform(x0, h, n, th + ha);
+        if (l <= r) { diff[l] += b; diff[r + 1] -= b; }
+    }
+    std::vector<double> cum(n + 1, 0.0); double run = 0.0;          // cum[j] = sum_{i<j} input[i]
+    for (int j = 0; j < n; ++j) { run += diff[j]; cum[j + 1] = cum[j] + run; }
+    auto ub = uv_pr_angles.request(); const double* ua = (const double*)ub.ptr; int nu = ub.shape[0];
+    auto result = py::array_t<double>({nu, 1}); double* out = (double*)result.request().ptr;
+    for (int i = 0; i < nu; ++i) {
+        int s = closest_uniform(x0, h, n, ua[i] - rf_size / 2), e = closest_uniform(x0, h, n, ua[i] + rf_size / 2);
+        out[i] = (s <= e) ? cum[e + 1] - cum[s] : 0.0;
+    }
+    return result;
+}
 // Pybind11 module definition
 PYBIND11_MODULE(geometry, m) {
     m.doc() = "Fast C++ implementation of geometry functions";
@@ -458,4 +560,8 @@ PYBIND11_MODULE(geometry, m) {
           py::arg("lum_mask"),
           py::arg("prey_pos"));
     
+
+    m.def("ray_sum_fov", &ray_sum_fov, py::arg("global_img"), py::arg("scatter"), py::arg("top"), py::arg("left"),
+          py::arg("start_coord"), py::arg("angles_rad"), py::arg("step_size") = 0.5);
+    m.def("read_prey_proj_fov", &read_prey_proj_fov);
 }

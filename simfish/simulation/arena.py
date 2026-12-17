@@ -289,7 +289,8 @@ class Arena:
         np.ndarray
             Sliced and masked image corresponding to the UV FOV.
         """
-        return self.uv_FOV.get_sliced_masked_image(self.global_luminance_mask)
+        f = self.uv_FOV
+        return (self.global_luminance_mask, f.local_scatter, int(f.full_fov_top), int(f.full_fov_left))
     
     def reset(self):
         """
