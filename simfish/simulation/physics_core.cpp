@@ -5,22 +5,24 @@
 // Minimal 2D rigid-body engine replacing pymunk for Simfish.
 //
 // One call to Physics.step() advances a full simulation step (phys_steps_per_sim_step
-// substeps), reproducing the former pymunk Space + Python collision callbacks. The aim is
-// to behave like pymunk (chipmunk 7), not merely plausibly, so the same scheme is used:
+// substeps), reproducing the former pymunk Space + Python collision callbacks, using
+// chipmunk 7's integration and contact-solver scheme:
 //
 //   per substep:
 //     1. integrate positions            p += (v + v_bias)*dt, angle += (w + w_bias)*dt
-//     2. broadphase                     port of chipmunk's dynamic bounding-box tree; its
-//                                       depth-first leaf order fixes the solve order below
-//     3. "begin" collision handlers     capture, prey touch, predator touch, wall touch
-//     4. contacts + solver              chipmunk narrow phase (incl. its polygon-segment
-//                                       contact clipping), pre-step, damping v *= damp^dt,
+//     2. "begin" collision handlers     capture, prey touch, predator touch, wall touch
+//     3. contacts + solver              chipmunk narrow phase, pre-step, damping v *= damp^dt,
 //                                       warm starting, 10 sequential-impulse iterations with
 //                                       separate bias velocities for penetration recovery
-//     5. prey impulses                  gait swim, touch jump, escape jump
-//     6. predator steering / removal
+//     4. prey impulses                  gait swim, touch jump, escape jump
+//     5. predator steering / removal
 //
-// Contact/arbiter state (begin flags, warm-start impulses, bias velocities, the tree) persists
+// Deliberate difference from pymunk: the fish's tail does not collide with the arena walls
+// (mouth and head do). Turns are instantaneous, so near a wall the tail could be swung deep
+// into or through it, and pymunk then resolved an ill-posed, solve-order-dependent tug of war
+// between head and tail contacts. The tail still collides with prey and the predator.
+//
+// Contact/arbiter state (begin flags, warm-start impulses, bias velocities) persists
 // across calls, as pymunk's did; reset() clears the per-episode part.
 //
 // Shapes (as in the former pymunk model):
@@ -143,7 +145,6 @@ struct Contact {
     BRef a, b; V2 r1, r2, n;
     double n_mass, bias, bounce, jn_acc, jb_acc;
     uint64_t key;             // shape pair + feature, for warm starting
-    int rank, sub;            // emission order (depth-first leaf rank; static pairs before dynamic)
 };
 
 // shape ids for contact keys
@@ -166,142 +167,7 @@ inline void apply_bias_imp(BRef& a, BRef& b, V2 r1, V2 r2, V2 j) {
 }
 
 
-// ---------------------------------------------------------------------------------------
-// Port of chipmunk's dynamic bounding-box tree (cpBBTree) and of the iteration order of
-// its leaf hash set (cpHashSet). The solver is order dependent when the fish is wedged
-// against a wall (head and tail contacts push in opposite directions and 10 Gauss-Seidel
-// iterations do not converge), and chipmunk solves arbiters in the order in which the
-// tree reports colliding pairs (depth-first over the dynamic tree). Reproducing the tree
-// reproduces that order and therefore pymunk's behaviour at walls.
-// ---------------------------------------------------------------------------------------
 struct BB { double l, b, r, t; };
-inline BB bb_merge(const BB& a, const BB& b) { return {std::min(a.l, b.l), std::min(a.b, b.b), std::max(a.r, b.r), std::max(a.t, b.t)}; }
-inline double bb_area(const BB& a) { return (a.r - a.l) * (a.t - a.b); }
-inline double bb_merged_area(const BB& a, const BB& b) {
-    return (std::max(a.r, b.r) - std::min(a.l, b.l)) * (std::max(a.t, b.t) - std::min(a.b, b.b));
-}
-inline double bb_proximity(const BB& a, const BB& b) { return std::fabs(a.l + a.r - b.l - b.r) + std::fabs(a.b + a.t - b.b - b.t); }
-inline bool bb_contains(const BB& a, const BB& b) { return a.l <= b.l && a.r >= b.r && a.b <= b.b && a.t >= b.t; }
-inline BB fat_bb(const BB& bb, double vx, double vy) {          // cpBBTree GetBB with velocity func
-    double x = (bb.r - bb.l) * 0.1, y = (bb.t - bb.b) * 0.1;
-    vx *= 0.1; vy *= 0.1;
-    return {bb.l + std::min(-x, vx), bb.b + std::min(-y, vy), bb.r + std::max(x, vx), bb.t + std::max(y, vy)};
-}
-
-class BBTree {
-public:
-    struct Node { BB bb; int A = -1, B = -1, parent = -1; int64_t obj = -1; int aux = 0; };   // obj >= 0 for leaves; aux: caller's index
-    std::vector<Node> nodes; std::vector<int> free_nodes;
-    int root = -1;
-    std::unordered_map<int64_t, int> leaf_of;                  // shape id -> leaf node
-    // cpHashSet emulation (only the iteration order matters)
-    struct Bin { int64_t hash; int next; };
-    std::vector<Bin> bins; std::vector<int> free_bins; std::vector<int> table; int entries = 0;
-    std::vector<int> leaf_node;                                // bin -> leaf node
-    static int next_prime(int n) {
-        static const int primes[] = {5, 13, 23, 47, 97, 193, 389, 769, 1543, 3079, 6151, 12289, 24593, 49157,
-                                     98317, 196613, 393241, 786433, 1572869, 3145739, 6291469, 12582917};
-        for (int p : primes) if (n <= p) return p;
-        return primes[21];
-    }
-    BBTree() { table.assign(next_prime(0), -1); }
-
-    bool has(int64_t id) const { return leaf_of.count(id) > 0; }
-
-    int node_new(int a, int b) {
-        int n; if (!free_nodes.empty()) { n = free_nodes.back(); free_nodes.pop_back(); nodes[n] = Node(); }
-        else { n = (int)nodes.size(); nodes.emplace_back(); }
-        nodes[n].A = a; nodes[n].B = b; nodes[a].parent = n; nodes[b].parent = n;
-        nodes[n].bb = bb_merge(nodes[a].bb, nodes[b].bb); nodes[n].parent = -1;
-        return n;
-    }
-    void set_A(int n, int v) { nodes[n].A = v; nodes[v].parent = n; }
-    void set_B(int n, int v) { nodes[n].B = v; nodes[v].parent = n; }
-    int other(int n, int c) const { return nodes[n].A == c ? nodes[n].B : nodes[n].A; }
-
-    int subtree_insert(int sub, int leaf) {
-        if (sub < 0) return leaf;
-        if (nodes[sub].obj >= 0) return node_new(leaf, sub);
-        const BB &a = nodes[nodes[sub].A].bb, &b = nodes[nodes[sub].B].bb, &l = nodes[leaf].bb;
-        double cost_a = bb_area(b) + bb_merged_area(a, l);
-        double cost_b = bb_area(a) + bb_merged_area(b, l);
-        if (cost_a == cost_b) { cost_a = bb_proximity(a, l); cost_b = bb_proximity(b, l); }
-        if (cost_b < cost_a) set_B(sub, subtree_insert(nodes[sub].B, leaf));
-        else set_A(sub, subtree_insert(nodes[sub].A, leaf));
-        nodes[sub].bb = bb_merge(nodes[sub].bb, nodes[leaf].bb);
-        return sub;
-    }
-    void replace_child(int parent, int child, int value) {
-        if (nodes[parent].A == child) { free_nodes.push_back(child); set_A(parent, value); }
-        else { free_nodes.push_back(child); set_B(parent, value); }
-        for (int n = parent; n >= 0; n = nodes[n].parent) nodes[n].bb = bb_merge(nodes[nodes[n].A].bb, nodes[nodes[n].B].bb);
-    }
-    int subtree_remove(int sub, int leaf) {
-        if (leaf == sub) return -1;
-        int parent = nodes[leaf].parent;
-        if (parent == sub) {
-            int o = other(sub, leaf); nodes[o].parent = nodes[sub].parent; free_nodes.push_back(sub); return o;
-        }
-        replace_child(nodes[parent].parent, parent, other(parent, leaf));
-        return sub;
-    }
-
-    void hs_insert(int64_t h, int node) {
-        int b; if (!free_bins.empty()) { b = free_bins.back(); free_bins.pop_back(); } else { b = (int)bins.size(); bins.emplace_back(); leaf_node.push_back(-1); }
-        leaf_node[b] = node;
-        size_t idx = (uint64_t)h % table.size();
-        bins[b] = {h, table[idx]}; table[idx] = b; ++entries;
-        if (entries >= (int)table.size()) {                       // cpHashSetResize
-            std::vector<int> nt(next_prime((int)table.size() + 1), -1);
-            for (size_t i = 0; i < table.size(); ++i)
-                for (int x = table[i]; x >= 0;) { int nx = bins[x].next; size_t j = (uint64_t)bins[x].hash % nt.size(); bins[x].next = nt[j]; nt[j] = x; x = nx; }
-            table.swap(nt);
-        }
-    }
-    void hs_remove(int64_t h) {
-        size_t idx = (uint64_t)h % table.size();
-        for (int* p = &table[idx]; *p >= 0; p = &bins[*p].next)
-            if (bins[*p].hash == h) { int x = *p; *p = bins[x].next; free_bins.push_back(x); --entries; return; }
-    }
-
-    void insert(int64_t id, const BB& bb, double vx, double vy) {
-        int n; if (!free_nodes.empty()) { n = free_nodes.back(); free_nodes.pop_back(); nodes[n] = Node(); }
-        else { n = (int)nodes.size(); nodes.emplace_back(); }
-        nodes[n].obj = id; nodes[n].bb = fat_bb(bb, vx, vy);
-        hs_insert(id, n);
-        leaf_of[id] = n;
-        root = subtree_insert(root, n); nodes[root].parent = -1;
-    }
-    void remove(int64_t id) {
-        auto it = leaf_of.find(id); if (it == leaf_of.end()) return;
-        int n = it->second; hs_remove(id); leaf_of.erase(it);
-        root = subtree_remove(root, n); if (root >= 0) nodes[root].parent = -1;
-        free_nodes.push_back(n);
-    }
-    // cpBBTreeReindexQuery, first half: update leaves in hash-set order. bb_of(id, bb, vx, vy).
-    template <class F> void reindex(F bb_of) {
-        for (size_t i = 0; i < table.size(); ++i)
-            for (int x = table[i]; x >= 0; x = bins[x].next) {
-                int n = leaf_node[x];
-                BB bb; double vx, vy; bb_of(nodes[n].aux, bb, vx, vy);
-                if (!bb_contains(nodes[n].bb, bb)) {
-                    nodes[n].bb = fat_bb(bb, vx, vy);
-                    root = subtree_remove(root, n); if (root >= 0) nodes[root].parent = -1;
-                    root = subtree_insert(root, n); nodes[root].parent = -1;
-                }
-            }
-    }
-    // depth-first leaf order (MarkSubtree)
-    void order(std::vector<int>& out) const {
-        out.clear(); if (root < 0) return;
-        std::vector<int> st{root};
-        while (!st.empty()) {
-            int n = st.back(); st.pop_back();
-            if (nodes[n].obj >= 0) { out.push_back(nodes[n].aux); continue; }
-            st.push_back(nodes[n].B); st.push_back(nodes[n].A);
-        }
-    }
-};
 
 }  // namespace
 
@@ -325,12 +191,6 @@ public:
         tri[1] = p + rot({-head_r, -head_r}, c, s);
         tri[2] = p + rot({-head_r, head_r}, c, s);
     }
-    static inline BB circle_bb(V2 c, double r) { return {c.x - r, c.y - r, c.x + r, c.y + r}; }
-    static inline BB tri_bb(const V2* v) {
-        return {std::min({v[0].x, v[1].x, v[2].x}), std::min({v[0].y, v[1].y, v[2].y}),
-                std::max({v[0].x, v[1].x, v[2].x}), std::max({v[0].y, v[1].y, v[2].y})};
-    }
-
     Physics(py::dict p) {
         auto g = [&](const char* k) { return p[k].cast<double>(); };
         dt = g("dt"); damp = g("damp"); width = g("width"); height = g("height");
@@ -353,21 +213,11 @@ public:
             double R_ = walls[5 * k + 4];
             wall_bb.push_back({std::min(a.x, b.x) - R_, std::min(a.y, b.y) - R_, std::max(a.x, b.x) + R_, std::max(a.y, b.y) + R_});
         }
-        {   // the fish shapes enter the tree at env construction, body at the origin, at rest
-            V2 m, h, tri[3]; fish_geometry(0, 0, 0, m, h, tri);
-            tree.insert(ID_MOUTH, circle_bb(m, mouth_r), 0, 0);
-            tree.insert(ID_HEAD, circle_bb(h, head_r), 0, 0);
-            tree.insert(ID_TAIL, tri_bb(tri), 0, 0);
-        }
         // chipmunk defaults: collisionSlop 0.1, collisionBias (1-0.1)^60
         slop = 0.1; bias_coef = 1.0 - std::pow(std::pow(0.9, 60.0), dt);
     }
 
     std::vector<Contact> contacts;
-    BBTree tree;                         // dynamic shapes (fish shapes, prey, predator), as in chipmunk
-    std::vector<int> dfs;
-    int cur_rank = 0, cur_sub = 0;       // emission order for contacts being added
-    static constexpr int64_t ID_MOUTH = 0, ID_HEAD = 1, ID_TAIL = 2;   // chipmunk shape ids of the fish
     std::vector<double> trace;          // fish state after every substep (debugging, if record_trace)
     bool record_trace = false;
     // contact state that persists across steps (as pymunk arbiters do); cleared by reset()
@@ -397,80 +247,12 @@ public:
         return seg_circle({w[0], w[1]}, {w[2], w[3]}, w[4], c, r);
     }
 
-    // Arena wall k (thick segment) vs the tail triangle: separating-axis test returning the
-    // minimum-penetration normal and up to two contacts, like chipmunk's GJK/EPA manifold.
-    // Note: when a sharp turn swings the tail right through the wall, the minimum translation
-    // can point *out* of the arena; this reproduces pymunk (the mouth-wall handler and
-    // _bring_fish_in_bounds then return the fish to the arena).
-    inline int wall_tri(int k, const V2* v, Hit* out, int* feat) const {
-        const BB& q = wall_bb[k]; BB tb = tri_bb(v);
-        if (tb.r <= q.l || tb.l >= q.r || tb.t <= q.b || tb.b >= q.t) return 0;
-        const double* w = &walls[5 * k];
-        V2 a{w[0], w[1]}, b{w[2], w[3]}; double R = w[4];
-        V2 nw{wall_n[2 * k], wall_n[2 * k + 1]};
-        V2 axes[8]; int na = 0;
-        axes[na++] = nw; axes[na++] = nw * -1.0;
-        for (int i = 0; i < 3; ++i) {
-            V2 e = v[(i + 1) % 3] - v[i]; double el = len(e); V2 en{e.y / el, -e.x / el};
-            axes[na++] = en; axes[na++] = en * -1.0;
-        }
-        double best_sep = -1e300; V2 u{0, 0}; double best_maxA = 0;
-        for (int i = 0; i < na; ++i) {
-            double maxA = std::max(dot(a, axes[i]), dot(b, axes[i])) + R;
-            double minB = std::min({dot(v[0], axes[i]), dot(v[1], axes[i]), dot(v[2], axes[i])});
-            double sep = minB - maxA;
-            if (sep > best_sep) { best_sep = sep; u = axes[i]; best_maxA = maxA; }
-        }
-        if (best_sep >= 0) return 0;
-        V2 n = u;
-        // --- chipmunk ContactPoints(SupportEdgeForSegment(seg, n), SupportEdgeForPoly(poly, -n)) ---
-        // segment support edge (radius R)
-        V2 sd = b - a; double sl = len(sd); V2 tn{sd.y / sl, -sd.x / sl};   // chipmunk seg->tn = rperp(b - a)
-        V2 e1a = a, e1b = b; int h1a = 0, h1b = 1;
-        if (!(dot(tn, n) > 0.0)) { e1a = b; e1b = a; h1a = 1; h1b = 0; }
-        // polygon support edge in direction -n (radius 0)
-        V2 mn = n * -1.0;
-        int i1 = 0; double best = dot(v[0], mn);
-        for (int i = 1; i < 3; ++i) { double d = dot(v[i], mn); if (d > best) { best = d; i1 = i; } }
-        int i0 = (i1 + 2) % 3, i2 = (i1 + 1) % 3;
-        auto plane_n = [&](int i) { V2 e = v[i] - v[(i + 2) % 3]; double l = len(e); return V2{e.y / l, -e.x / l}; };
-        V2 e2a, e2b; int h2a, h2b;
-        if (dot(mn, plane_n(i1)) > dot(mn, plane_n(i2))) { e2a = v[i0]; e2b = v[i1]; h2a = i0; h2b = i1; }
-        else { e2a = v[i1]; e2b = v[i2]; h2a = i1; h2b = i2; }
-        double d1a = cross(e1a, n), d1b = cross(e1b, n), d2a = cross(e2a, n), d2b = cross(e2b, n);
-        double den1 = 1.0 / (d1b - d1a + 1e-300), den2 = 1.0 / (d2b - d2a + 1e-300);
-        auto lerp = [](V2 p, V2 q, double t) { return p * (1 - t) + q * t; };
-        auto c01 = [](double t) { return std::clamp(t, 0.0, 1.0); };
-        int nc = 0;
-        {
-            V2 p1 = n * R + lerp(e1a, e1b, c01((d2b - d1a) * den1));
-            V2 p2 = lerp(e2a, e2b, c01((d1a - d2a) * den2));
-            if (dot(p2 - p1, n) <= 0.0) { out[nc] = Hit{true, n, p1, p2}; feat[nc++] = h1a * 8 + h2b; }
-        }
-        {
-            V2 p1 = n * R + lerp(e1a, e1b, c01((d2a - d1a) * den1));
-            V2 p2 = lerp(e2a, e2b, c01((d1b - d2a) * den2));
-            if (dot(p2 - p1, n) <= 0.0) { out[nc] = Hit{true, n, p1, p2}; feat[nc++] = h1b * 8 + h2a; }
-        }
-        return nc;
-    }
-
-    // Debug helper: contacts between arena wall k and the tail of a fish at (x, y, angle).
-    py::list debug_wall_tail(int k, double x, double y, double ang) const {
-        double c = std::cos(ang), s = std::sin(ang); V2 p{x, y}; V2 tri[3];
-        tri[0] = p + rot({-head_r - tail_len, 0}, c, s); tri[1] = p + rot({-head_r, -head_r}, c, s);
-        tri[2] = p + rot({-head_r, head_r}, c, s);
-        Hit h[2]; int f[2]; int n = wall_tri(k, tri, h, f); py::list out;
-        for (int i = 0; i < n; ++i) out.append(py::make_tuple(h[i].n.x, h[i].n.y, h[i].p1.x, h[i].p1.y, h[i].p2.x, h[i].p2.y));
-        return out;
-    }
-
     // Pre-step a contact (chipmunk cpArbiterPreStep): uses velocities *before* damping for bounce.
     std::unordered_map<uint64_t, double> cache, next_cache;   // accumulated normal impulse per contact
 
     inline void add_contact(const BRef& A, const BRef& B, const Hit& h, double e, uint64_t key) {
         Contact c;
-        c.key = key; c.rank = cur_rank; c.sub = cur_sub;
+        c.key = key;
         c.a = A; c.b = B; c.n = h.n;
         c.r1 = h.p1 - V2{A.cx, A.cy}; c.r2 = h.p2 - V2{B.cx, B.cy};
         double dist = dot(h.p2 - h.p1, h.n);                  // < 0 when penetrating
@@ -529,9 +311,7 @@ public:
                   py::array_t<double> prey_angle, py::array_t<uint8_t> prey_alive,
                   py::array_t<double> prey_imp_first, py::array_t<double> prey_imp_rest,
                   py::array_t<double> prey_bias, py::array_t<uint8_t> prey_flags, py::array_t<int64_t> prey_ids,
-                  py::array_t<int64_t> prey_shape_ids,
-                  py::array_t<double> pred_state, bool pred_alive_in, bool pred_fresh, int64_t pred_shape_id,
-                  py::array_t<double> pred_target,
+                  py::array_t<double> pred_state, bool pred_alive_in, bool pred_fresh, py::array_t<double> pred_target,
                   py::array_t<double> cloud_walls, bool making_capture, int num_steps, uint64_t seed) {
         double* F = fish_state.mutable_data();
         const int N = (int)prey_angle.shape(0);
@@ -542,7 +322,6 @@ public:
         const double* CW = cloud_walls.data(); const int ncw = (int)(cloud_walls.size() / 5);
         double* pb = prey_bias.mutable_data(); uint8_t* PF = prey_flags.mutable_data();
         const int64_t* PID = prey_ids.data();
-        const int64_t* SID = prey_shape_ids.data();
         if (fish_state.size() < 9 || pred_state.size() < 9) throw std::runtime_error("state arrays need 9 entries");
         if (pred_fresh || !pred_alive_in) reset_predator();
         const int nw = (int)(walls.size() / 5);
@@ -551,35 +330,6 @@ public:
         Rng rng(seed);
         bool pred_alive = pred_alive_in;
 
-        // --- keep the broadphase tree in sync with prey / predator added or removed since last call
-        std::unordered_map<int64_t, int> prey_idx;
-        for (int i = 0; i < N; ++i) prey_idx[SID[i]] = i;
-        {
-            std::vector<int64_t> gone;
-            for (auto& kv : tree.leaf_of) {
-                int64_t id = kv.first;
-                if (id == ID_MOUTH || id == ID_HEAD || id == ID_TAIL) continue;
-                if (pred_alive && id == pred_shape_id) continue;
-                if (!prey_idx.count(id)) gone.push_back(id);
-            }
-            std::sort(gone.begin(), gone.end());
-            for (int64_t id : gone) tree.remove(id);
-            std::vector<std::pair<int64_t, int>> fresh;
-            for (int i = 0; i < N; ++i) if (!tree.has(SID[i])) fresh.push_back({SID[i], i});
-            if (pred_alive && !tree.has(pred_shape_id)) fresh.push_back({pred_shape_id, -1});
-            std::sort(fresh.begin(), fresh.end());
-            for (auto& f : fresh) {
-                if (f.second >= 0) { int i = f.second; tree.insert(f.first, circle_bb({PP[2*i], PP[2*i+1]}, prey_r), PV[2*i], PV[2*i+1]); }
-                else tree.insert(f.first, circle_bb({D[0], D[1]}, pred_r), D[2], D[3]);
-            }
-        }
-        // leaf aux index for this call: prey index i >= 0, fish mouth/head/tail -1/-2/-3, predator -4
-        tree.nodes[tree.leaf_of[ID_MOUTH]].aux = -1; tree.nodes[tree.leaf_of[ID_HEAD]].aux = -2;
-        tree.nodes[tree.leaf_of[ID_TAIL]].aux = -3;
-        for (int i = 0; i < N; ++i) tree.nodes[tree.leaf_of[SID[i]]].aux = i;
-        if (pred_alive) tree.nodes[tree.leaf_of[pred_shape_id]].aux = -4;
-        int rank_fish[3] = {0, 0, 0}, rank_pred = 0;
-        std::vector<int> rank_prey(N, 0);
         int n_captured = 0; bool touched_predator = false, pred_removed = false, pred_at_target = false;
         bool touched_edge_this_step = false;
 
@@ -591,7 +341,7 @@ public:
         auto pred_ref = [&]() { return BRef{&D[2], &D[3], &zero_w, &db[0], &db[1], &zero_wb, 1.0 / pred_m, 0.0, D[0], D[1]}; };
         auto prey_ref = [&](int i) { return BRef{&PV[2*i], &PV[2*i+1], &pw[i], &pb[2*i], &pb[2*i+1], &pwb[i], 1.0 / prey_m, 0.0, PP[2*i], PP[2*i+1]}; };
         auto static_ref = [&]() { for (double& x : sv) x = 0; return BRef{&sv[0], &sv[1], &sv[2], &sv[3], &sv[4], &sv[5], 0.0, 0.0, 0.0, 0.0}; };
-        std::vector<int> touches(N, 0), captured_now;
+        std::vector<int> touches(N, 0);
         std::vector<uint8_t> in_range(N, 0);
         std::vector<double> pc(N), ps(N);
         for (int i = 0; i < N; ++i) { pc[i] = std::cos(PA[i]); ps[i] = std::sin(PA[i]); }
@@ -617,20 +367,6 @@ public:
             auto fish_shapes = [&](V2& mouth, V2& head, V2* tri) { fish_geometry(F[0], F[1], F[4], mouth, head, tri); };
             V2 mouth, head, tri[3];
             fish_shapes(mouth, head, tri);
-
-            // broadphase: update the tree (chipmunk cpBBTreeReindexQuery) and get the leaf order
-            tree.reindex([&](int a, BB& bb, double& vx, double& vy) {
-                if (a >= 0) { bb = circle_bb({PP[2*a], PP[2*a+1]}, prey_r); vx = PV[2*a]; vy = PV[2*a+1]; }
-                else if (a == -1) { bb = circle_bb(mouth, mouth_r); vx = F[2]; vy = F[3]; }
-                else if (a == -2) { bb = circle_bb(head, head_r); vx = F[2]; vy = F[3]; }
-                else if (a == -3) { bb = tri_bb(tri); vx = F[2]; vy = F[3]; }
-                else { bb = circle_bb({D[0], D[1]}, pred_r); vx = D[2]; vy = D[3]; }
-            });
-            tree.order(dfs);
-            for (int r = 0; r < (int)dfs.size(); ++r) {
-                int a = dfs[r];
-                if (a >= 0) rank_prey[a] = r; else if (a == -4) rank_pred = r; else rank_fish[-1 - a] = r;
-            }
 
             // ---- 2. begin handlers -----------------------------------------------------
             // mouth <-> arena walls
@@ -672,7 +408,7 @@ public:
                         double diff = std::atan2(std::sin(raw), std::cos(raw));
                         valid = std::fabs(diff) < capture_angle;
                     }
-                    if (valid) { alive[i] = 0; ++n_captured; consumed_now = true; captured_now.push_back(i); PF[3*i] = PF[3*i+1] = PF[3*i+2] = 0; continue; }
+                    if (valid) { alive[i] = 0; ++n_captured; consumed_now = true; PF[3*i] = PF[3*i+1] = PF[3*i+2] = 0; continue; }
                     touches[i] += 1;
                 }
                 PF[3*i] = hm;
@@ -707,24 +443,16 @@ public:
             contacts.clear();
             fish_shapes(mouth, head, tri);
             BRef fr = fish_ref(), wr = static_ref();
-            // Contacts are tagged with the depth-first rank of the leaf at which chipmunk reports
-            // the pair (the dynamic leaf for static pairs, the later leaf for dynamic pairs) and
-            // stable-sorted by it below, giving chipmunk's solve order.
-            cur_sub = 0;
-            for (int k = 0; k < nw; ++k) {                       // fish <-> arena walls (e = 0)
-                cur_rank = rank_fish[ID_TAIL];
-                Hit th[2]; int tf[2]; int nt = wall_tri(k, tri, th, tf);
-                for (int t = 0; t < nt; ++t) add_contact(wr, fr, th[t], 0.0, ckey(S_WALL + k, S_TAIL, tf[t]));
-                cur_rank = rank_fish[ID_HEAD];
-                Hit h = wall_circle(k, head, head_r);   if (h.hit) add_contact(wr, fr, h, 0.0, ckey(S_WALL + k, S_HEAD, 0));
-                cur_rank = rank_fish[ID_MOUTH];
-                h = wall_circle(k, mouth, mouth_r);     if (h.hit) add_contact(wr, fr, h, 0.0, ckey(S_WALL + k, S_MOUTH, 0));
+            // fish <-> arena walls (e = 0). Only mouth and head collide with walls; the tail
+            // passes through them (see header).
+            for (int k = 0; k < nw; ++k) {
+                Hit h = wall_circle(k, mouth, mouth_r); if (h.hit) add_contact(wr, fr, h, 0.0, ckey(S_WALL + k, S_MOUTH, 0));
+                h = wall_circle(k, head, head_r);       if (h.hit) add_contact(wr, fr, h, 0.0, ckey(S_WALL + k, S_HEAD, 0));
             }
             for (int i = 0; i < N; ++i) {
                 if (!alive[i]) continue;
                 V2 c{PP[2*i], PP[2*i+1]};
                 BRef pr_ = prey_ref(i);
-                cur_rank = rank_prey[i]; cur_sub = 0;
                 for (int k = 0; k < nw; ++k) {                   // prey <-> arena walls (e = 0)
                     Hit h = wall_circle(k, c, prey_r); if (h.hit) add_contact(wr, pr_, h, 0.0, ckey(S_WALL + k, S_PREY + (uint64_t)PID[i], 0));
                 }
@@ -732,12 +460,8 @@ public:
                     V2 a, b; double r; wall_seg(&CW[5 * k], a, b, r);
                     Hit h = seg_circle(a, b, r, c, prey_r); if (h.hit) add_contact(wr, pr_, h, 0.0, ckey(S_CLOUD + k, S_PREY + (uint64_t)PID[i], 0));
                 }
-                cur_sub = 1;
-                cur_rank = std::max(rank_prey[i], rank_fish[ID_MOUTH]);
                 if (PF[3*i]) { Hit h = circle_circle(mouth, mouth_r, c, prey_r); if (h.hit) add_contact(fr, pr_, h, 1.0, ckey(S_MOUTH, S_PREY + (uint64_t)PID[i], 0)); }
-                cur_rank = std::max(rank_prey[i], rank_fish[ID_HEAD]);
                 if (PF[3*i+1])  { Hit h = circle_circle(head, head_r, c, prey_r);   if (h.hit) add_contact(fr, pr_, h, 1.0, ckey(S_HEAD, S_PREY + (uint64_t)PID[i], 0)); }
-                cur_rank = std::max(rank_prey[i], rank_fish[ID_TAIL]);
                 if (PF[3*i+2])  { Hit h = tri_circle(tri, c, prey_r);               if (h.hit) add_contact(fr, pr_, h, 1.0, ckey(S_TAIL, S_PREY + (uint64_t)PID[i], 0)); }
             }
             // prey <-> prey (e = 1), sweep along x with insertion-sorted order
@@ -753,7 +477,6 @@ public:
                     if (PP[2 * j] - PP[2 * i] >= 2 * prey_r) break;
                     if (!alive[j]) continue;
                     Hit h = circle_circle({PP[2*i], PP[2*i+1]}, prey_r, {PP[2*j], PP[2*j+1]}, prey_r);
-                    cur_rank = std::max(rank_prey[i], rank_prey[j]); cur_sub = 1;
                     if (h.hit) add_contact(prey_ref(i), prey_ref(j), h, 1.0, ckey(S_PREY + (uint64_t)std::min(PID[i], PID[j]), S_PREY + (uint64_t)std::max(PID[i], PID[j]), 0));
                 }
             }
@@ -762,7 +485,6 @@ public:
                 Hit hs[3] = {circle_circle(mouth, mouth_r, pc_, pred_r), circle_circle(head, head_r, pc_, pred_r),
                              tri_circle(tri, pc_, pred_r)};
                 for (int k = 0; k < 3; ++k) if (hs[k].hit && !ign_pf[k]) {
-                    cur_rank = std::max(rank_pred, rank_fish[k]); cur_sub = 1;
                     add_contact(fr, pred_ref(), hs[k], 1.0, ckey(S_PRED, (uint64_t)k + 1, 0));
                 }
             }
@@ -771,8 +493,6 @@ public:
             for (int i = 0; i < N; ++i) if (alive[i]) { PV[2*i] *= damp; PV[2*i+1] *= damp; }
             if (pred_alive) { D[2] *= damp; D[3] *= damp; }
 
-            std::stable_sort(contacts.begin(), contacts.end(), [](const Contact& a, const Contact& b) {
-                return a.rank != b.rank ? a.rank < b.rank : a.sub < b.sub; });
             warm_start();
             solve();
 
@@ -809,10 +529,6 @@ public:
                     D[3] += std::sin(D[4]) * pred_impulse / pred_m;
                 }
             }
-            // shapes removed during the substep leave the tree after it (pymunk post-step removal)
-            for (int i : captured_now) tree.remove(SID[i]);
-            captured_now.clear();
-            if (!pred_alive && pred_alive_in && tree.has(pred_shape_id)) tree.remove(pred_shape_id);
         }
 
         py::dict out;
@@ -832,6 +548,5 @@ PYBIND11_MODULE(physics_core, m) {
         .def("step", &Physics::step)
         .def_readonly("trace", &Physics::trace)
         .def_readwrite("record_trace", &Physics::record_trace)
-        .def("debug_wall_tail", &Physics::debug_wall_tail)
         .def("reset", &Physics::reset);
 }

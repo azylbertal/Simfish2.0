@@ -77,11 +77,6 @@ class BaseEnvironment(dm_env.Environment):
         self.predator_impulse = self.env_variables["predator_velocity"] * LARGE_MASS * (1 - PHYS_DAMP ** self.phys_dt)
         self.predator_inertia = moment_for_circle(LARGE_MASS, 0, self.env_variables['predator_radius'], (0, 0))
 
-        # Shape ids as chipmunk assigned them (sequentially, as shapes were added to the space):
-        # fish mouth/head/tail = 0, 1, 2, arena walls = 3..6, then prey, cloud walls and predators
-        # in creation order. The physics core uses them to reproduce pymunk's broadphase order.
-        self._next_shape_id = 3
-        self._predator_shape_id = -1
         self.prey_cloud_walls = np.zeros((0, 5))
         self.predator_body = None
         self._init_prey_arrays()
@@ -238,6 +233,7 @@ class BaseEnvironment(dm_env.Environment):
           prey  <-> fish body    : touch (prey jumps)
           pred  <-> fish         : touched_predator after immunity period (contact then ignored)
           fish mouth <-> wall    : _touch_wall / _touch_wall_reflect logic
+          fish tail  <-> wall    : no collision (deliberate change from pymunk, see physics_core.cpp)
           pred  <-> wall         : predator removed
           prey  <-> pred, fish/pred <-> prey-cloud walls : no collision
         """
@@ -268,7 +264,6 @@ class BaseEnvironment(dm_env.Environment):
         self.prey_angle = np.zeros(0)
         self.prey_bias = np.zeros((0, 2))                  # solver bias velocities
         self.prey_contact = np.zeros((0, 3), dtype=np.uint8)   # touching fish mouth/head/tail
-        self.prey_shape_ids = np.zeros(0, dtype=np.int64)
 
     @property
     def num_prey(self):
@@ -335,7 +330,6 @@ class BaseEnvironment(dm_env.Environment):
                       [i[0] + h, i[1] + h, i[0] + h, i[1] - h, 1],
                       [i[0] - h, i[1] - h, i[0] + h, i[1] - h, 1]]
         self.prey_cloud_walls = np.array(walls, dtype=np.float64).reshape(-1, 5)
-        self._next_shape_id += len(walls)
 
     def _create_walls(self):
         """
@@ -349,7 +343,6 @@ class BaseEnvironment(dm_env.Environment):
             [w - wall_width, h, w - wall_width, wall_width, wall_width],
             [wall_width, wall_width, w, wall_width, wall_width],
         ], dtype=np.float64)
-        self._next_shape_id += len(self.arena_walls)
 
     def _create_prey(self, prey_position=None, prey_orientation=None, prey_gait=None, prey_age=None):
         """
@@ -401,8 +394,6 @@ class BaseEnvironment(dm_env.Environment):
         self.prey_angle = np.append(self.prey_angle, angle)
         self.prey_bias = np.vstack([self.prey_bias, np.zeros((1, 2))])
         self.prey_contact = np.vstack([self.prey_contact, np.zeros((1, 3), dtype=np.uint8)])
-        self.prey_shape_ids = np.append(self.prey_shape_ids, self._next_shape_id)
-        self._next_shape_id += 1
 
     def _check_proximity(self, feature_position, sensing_distance):
         """
@@ -467,7 +458,6 @@ class BaseEnvironment(dm_env.Environment):
         self.prey_angle = self.prey_angle[keep]
         self.prey_bias = self.prey_bias[keep]
         self.prey_contact = self.prey_contact[keep]
-        self.prey_shape_ids = self.prey_shape_ids[keep]
         idx = np.flatnonzero(keep)
         if self.env_variables["prey_reproduction_mode"]:
             self.prey_ages = [self.prey_ages[i] for i in idx]
@@ -553,8 +543,6 @@ class BaseEnvironment(dm_env.Environment):
         """Create the predator."""
         self.predator_body = Body(LARGE_MASS, self.predator_inertia)
         self._predator_fresh = True
-        self._predator_shape_id = self._next_shape_id
-        self._next_shape_id += 1
 
         fish_position = self.fish.body.position
 
@@ -715,9 +703,8 @@ class BaseEnvironment(dm_env.Environment):
         out = self.physics.step(
             self.fish.body.state, self.prey_pos, self.prey_vel, self.prey_angle, alive,
             imp_first, imp_rest, self.prey_bias, self.prey_contact,
-            np.asarray(self.prey_identifiers, dtype=np.int64), self.prey_shape_ids,
-            self._predator_state, self.predator_body is not None, self._predator_fresh, self._predator_shape_id,
-            self._predator_target,
+            np.asarray(self.prey_identifiers, dtype=np.int64),
+            self._predator_state, self.predator_body is not None, self._predator_fresh, self._predator_target,
             self.prey_cloud_walls.ravel(), bool(self.fish.making_capture), int(self.num_steps),
             int(self.rng.integers(0, 2 ** 63)))
 
